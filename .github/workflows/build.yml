@@ -1,0 +1,57 @@
+name: Build APK
+on: workflow_dispatch
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Make sure the Android SDK pieces exist
+        run: |
+          BT="$ANDROID_HOME/build-tools/36.0.0"
+          JAR="$ANDROID_HOME/platforms/android-36/android.jar"
+          if [ ! -d "$BT" ] || [ ! -f "$JAR" ]; then
+            yes | sudo -E "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+            sudo -E "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;36.0.0" "platforms;android-36"
+          fi
+
+      - name: Build
+        run: |
+          set -e
+          BT="$ANDROID_HOME/build-tools/36.0.0"
+          JAR="$ANDROID_HOME/platforms/android-36/android.jar"
+          rm -rf build
+          mkdir -p build/gen build/classes build/dex
+
+          "$BT/aapt2" compile --dir res -o build/res.zip
+          "$BT/aapt2" link -o build/base.apk -I "$JAR" --manifest AndroidManifest.xml -A assets \
+            --java build/gen --min-sdk-version 28 --target-sdk-version 36 build/res.zip
+
+          LIBS=$(ls libs/*.jar | tr '\n' ':')
+          find src build/gen -name '*.java' > build/sources.txt
+          javac --release 17 -encoding UTF-8 -Xlint:-deprecation \
+            -classpath "${JAR}:${LIBS}" -d build/classes @build/sources.txt
+          jar cf build/classes.jar -C build/classes .
+
+          "$BT/d8" --release --min-api 28 --lib "$JAR" --output build/dex build/classes.jar libs/*.jar
+          (cd build/dex && zip -q ../base.apk classes.dex)
+
+          "$BT/zipalign" -f -p 4 build/base.apk build/aligned.apk
+          keytool -genkeypair -keystore build/debug.keystore -storepass android -alias androiddebugkey \
+            -keypass android -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+          "$BT/apksigner" sign --ks build/debug.keystore --ks-pass pass:android \
+            --ks-key-alias androiddebugkey --key-pass pass:android \
+            --out BeeMacro.apk build/aligned.apk
+          ls -l BeeMacro.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BeeMacro-apk
+          path: BeeMacro.apk
