@@ -40,7 +40,7 @@ jobs:
               public int planter1Slot = 2, planter2Slot = 3, planter3Slot = 4;
               public int planter1Minutes = 480, planter2Minutes = 375, planter3Minutes = 307;
               public double planter1Placed = 0, planter2Placed = 0, planter3Placed = 0;   // System.currentTimeMillis() when placed (0 = none)
-              public int planterYesX = 58, planterYesY = 56;   // harvest popup, Yes button, % of screen width / height
+              public int planterYesX = 42, planterYesY = 61;   // harvest popup, Yes button, % of screen width / height
               public String planterRealField = "";             // set only while a planter trip has swapped the field
               public String planterField(int i) { return i == 0 ? planter1Field : i == 1 ? planter2Field : planter3Field; }
               public int planterSlotOf(int i) { return i == 0 ? planter1Slot : i == 1 ? planter2Slot : planter3Slot; }
@@ -181,6 +181,38 @@ jobs:
               return s.replace(m, UI_HELPER + "\n" + m, 1)
 
           edit('Profile.java', prof); edit('Engine.java', eng); edit('MainActivity.java', ui)
+
+          # ------------------------------------------------------------------ Camera: a missed turn must not leave the view diagonal
+          def eng2(s):
+              g = s.index("    private void guidedCamera() {")
+              a = "        int bestTurn = 0; double topRow = -1;\n"
+              b = "        if (bestTurn != 0) { in.rotate(bestTurn > 4 ? bestTurn - 8 : bestTurn); sleep(450); }\n"
+              ia = s.index(a, g); ib = s.index(b, ia)
+              assert ia < ib and ib - ia < 900
+              new = (
+          "        int bestTurn = 0; double topRow = -1;\n"
+          "        for (int attempt = 0; attempt < 3; attempt++) {   // a lagging game can miss a turn key: check we really ended on the best view\n"
+          "            bestTurn = 0; topRow = -1;\n"
+          "            for (int turn = 0; turn < 8; turn++) {\n"
+          "                double g = 0;\n"
+          "                for (int i = 0; i < 2; i++) { checkpoint(); Monitor.fresh(SystemClock.uptimeMillis(), 1000); g = Math.max(g, Monitor.goldRow); }\n"
+          "                if (g > topRow) { topRow = g; bestTurn = turn; }\n"
+          "                in.rotate(1); sleep(450);\n"
+          "            }\n"
+          "            if (bestTurn != 0) { in.rotate(bestTurn > 4 ? bestTurn - 8 : bestTurn); sleep(450); }\n"
+          "            double chk = 0;\n"
+          "            for (int i = 0; i < 2; i++) { checkpoint(); Monitor.fresh(SystemClock.uptimeMillis(), 1000); chk = Math.max(chk, Monitor.goldRow); }\n"
+          "            if (chk >= 0.8 * topRow || attempt == 2) break;\n"
+          "            Log.add(String.format(Locale.US, \"camera: after turning to the best view the hive row read %.2f, the scan saw %.2f: a turn was probably missed, scanning again\", chk, topRow));\n"
+          "        }\n")
+              return s[:ia] + new + s[ib + len(b):]
+
+          def svc(s):
+              a = "Keys.tap(count > 0 ? Keys.PERIOD : Keys.COMMA, 50)) return false; SystemClock.sleep(120); }"
+              assert s.count(a) == 1
+              return s.replace(a, "Keys.tap(count > 0 ? Keys.PERIOD : Keys.COMMA, 90)) return false; SystemClock.sleep(200); }", 1)
+
+          edit('Engine.java', eng2); edit('MacroService.java', svc)
           print('planter patch applied')
           PYEOF
 
