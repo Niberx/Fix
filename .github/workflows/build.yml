@@ -21,6 +21,169 @@ jobs:
             sudo -E "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;36.0.0" "platforms;android-36"
           fi
 
+      - name: Add the planter feature
+        run: |
+          python3 - <<'PYEOF'
+          import re
+          base = 'src/com/iipxp/beemacro/'
+          def edit(fn, fnc):
+              s = open(base + fn).read(); s2 = fnc(s); open(base + fn, 'w').write(s2)
+
+          # ------------------------------------------------------------------ Profile: settings + saved planter times
+          def prof(s):
+              a = "    public int sprinklerSlot = 1;\n"
+              assert a in s
+              add = '''
+              // Planters (hotbar): up to 3 planters, each on a short trip from the hive to its own field. Priority = 1, 2, 3.
+              public boolean planterOn = false;
+              public String planter1Field = "pinetree", planter2Field = "spider", planter3Field = "blueflower";
+              public int planter1Slot = 2, planter2Slot = 3, planter3Slot = 4;
+              public int planter1Minutes = 480, planter2Minutes = 375, planter3Minutes = 307;
+              public double planter1Placed = 0, planter2Placed = 0, planter3Placed = 0;   // System.currentTimeMillis() when placed (0 = none)
+              public int planterYesX = 58, planterYesY = 56;   // harvest popup, Yes button, % of screen width / height
+              public String planterRealField = "";             // set only while a planter trip has swapped the field
+              public String planterField(int i) { return i == 0 ? planter1Field : i == 1 ? planter2Field : planter3Field; }
+              public int planterSlotOf(int i) { return i == 0 ? planter1Slot : i == 1 ? planter2Slot : planter3Slot; }
+              public int planterMinutesOf(int i) { return i == 0 ? planter1Minutes : i == 1 ? planter2Minutes : planter3Minutes; }
+              public double planterPlacedOf(int i) { return i == 0 ? planter1Placed : i == 1 ? planter2Placed : planter3Placed; }
+              public void setPlanterField(int i, String v) { if (i == 0) planter1Field = v; else if (i == 1) planter2Field = v; else planter3Field = v; }
+              public void setPlanterSlot(int i, int v) { if (i == 0) planter1Slot = v; else if (i == 1) planter2Slot = v; else planter3Slot = v; }
+              public void setPlanterMinutes(int i, int v) { if (i == 0) planter1Minutes = v; else if (i == 1) planter2Minutes = v; else planter3Minutes = v; }
+              public void setPlanterPlaced(int i, double v) { if (i == 0) planter1Placed = v; else if (i == 1) planter2Placed = v; else planter3Placed = v; }
+          '''
+              return s.replace(a, a + add, 1)
+
+          # ------------------------------------------------------------------ Engine
+          ENGINE_METHODS = '''
+              // ------------------------------------------------------------------ Planters (hotbar), one short trip each
+              private int errandIdx = -1;                       // >= 0 while a planter trip is running
+              private final long[] errandSkipUntil = new long[3];   // a failed trip: leave that planter alone for a while
+
+              private static String fmtTime(long ms) { return new java.text.SimpleDateFormat("h:mm a MM/dd/yy", Locale.US).format(new java.util.Date(ms)); }
+
+              /** Which planter needs a trip now (never placed, or its ready time has passed), in priority order 1, 2, 3; -1 = none. */
+              private int planterErrandIndex() {
+                  if (!p.planterOn || touring()) return -1;
+                  long now = System.currentTimeMillis();
+                  for (int i = 0; i < 3; i++) {
+                      double placed = p.planterPlacedOf(i);
+                      boolean ready = placed <= 0 || now >= (long) placed + p.planterMinutesOf(i) * 60_000L;
+                      if (ready && now >= errandSkipUntil[i]) return i;
+                  }
+                  return -1;
+              }
+
+              /** At the end of the walk to the planter's field: harvest the finished planter (E, then Yes), then place a new one. */
+              private void planterErrand(int i) {
+                  String fname = Routes.name(p.field);
+                  double placed = p.planterPlacedOf(i);
+                  if (placed > 0) {
+                      phase("Planter harvest", "nav");
+                      sleep(600);
+                      Vision.Result seen = waitFor(r -> r.prompt == Vision.Prompt.TAP_OTHER, 2500);
+                      Log.add("planter " + (i + 1) + ": " + fname + ", ready time " + fmtTime((long) placed + p.planterMinutesOf(i) * 60_000L) + " has passed, "
+                              + (seen != null ? "harvest prompt seen" : "NO harvest prompt seen (out of reach or prompt not read), trying anyway"));
+                      in.key(Keys.E, 80); sleep(1200);
+                      boolean yes = in.tap(p.planterYesX / 100f, p.planterYesY / 100f); sleep(1500);
+                      Log.add("planter " + (i + 1) + ": harvest sent (Yes tap " + (yes ? "sent" : "NOT sent") + " at " + p.planterYesX + "%," + p.planterYesY + "%)");
+                      p.setPlanterPlaced(i, 0); App.save(in);
+                  }
+                  phase("Planter place", "nav");
+                  sleep(400);
+                  boolean sent = in.key(android.view.KeyEvent.KEYCODE_1 + p.planterSlotOf(i) - 1, 150); sleep(1200);
+                  Vision.Result seen2 = waitFor(r -> r.prompt == Vision.Prompt.TAP_OTHER, 1500);
+                  long at = System.currentTimeMillis();
+                  Log.add("planter " + (i + 1) + ": placed in " + fname + " with key " + p.planterSlotOf(i) + " (" + (sent ? "sent" : "NOT sent")
+                          + (seen2 != null ? ", planter prompt seen" : ", no planter prompt seen afterwards") + "), ready at " + fmtTime(at + p.planterMinutesOf(i) * 60_000L));
+                  if (sent) { p.setPlanterPlaced(i, at); App.save(in); }
+                  errandSkipUntil[i] = 0;
+              }
+          '''
+
+          def eng(s):
+              # 1. put a field back that a crash left swapped
+              a = "        if (p.fieldTour) tourStart();\n"
+              assert s.count(a) == 1
+              s = s.replace(a, "        if (!p.planterRealField.isEmpty()) { p.field = p.planterRealField; p.planterRealField = \"\"; App.save(in); }\n" + a, 1)
+
+              # 2. split cycleKb right where the field is chosen
+              start = s.index("    private void cycleKb() {")
+              cut = "        String fname = Routes.name(p.field);\n"
+              k = s.index(cut, start)
+              head = '''        int errand = planterErrandIndex();
+                  if (errand < 0) { fieldTrip(); return; }
+                  String realField = p.field;
+                  p.planterRealField = realField; p.field = p.planterField(errand); App.save(in);
+                  errandIdx = errand; errandSkipUntil[errand] = System.currentTimeMillis() + 20 * 60_000L;
+                  Log.add("planter " + (errand + 1) + ": short trip to " + Routes.name(p.field) + " (every trip starts and ends at the hive)");
+                  try { fieldTrip(); }
+                  finally { errandIdx = -1; p.field = realField; p.planterRealField = ""; App.save(in); }
+              }
+
+              /** One trip: hive → field → (farm, or a planter errand) → hive. */
+              private void fieldTrip() {
+          '''
+              s = s[:k] + head + s[k:]
+
+              # 3. farm, or planter errand
+              b = "        if (!cornerWanted()) placeSprinkler();\n"
+              kb = s.index(b, k)
+              assert s.count(b) == 1
+              s = s[:kb] + "        if (errandIdx >= 0) { planterErrand(errandIdx); }\n        else {\n" + s[kb:]
+              m = re.compile(r"        if \(p\.fieldRotate != 0\) in\.rotate\(-p\.fieldRotate\);[^\n]*\n").search(s, kb)
+              assert m
+              s = s[:m.end()] + "        }\n" + s[m.end():]
+
+              # 4. no converting after a planter trip (the bag is empty), then the methods
+              c = "        if (p.autoConvert) { phase(\"Converting\", \"convert\"); convert(); tripConverted = true; }\n    }\n\n    /** The character must be standing still"
+              assert s.count(c) == 1
+              s = s.replace(c, "        if (p.autoConvert && errandIdx < 0) { phase(\"Converting\", \"convert\"); convert(); tripConverted = true; }\n    }\n" + ENGINE_METHODS + "\n    /** The character must be standing still", 1)
+              return s
+
+          # ------------------------------------------------------------------ App screen: Hive tab
+          UI_HELPER = '''
+              String planterReady(int i) {
+                  double placed = p.planterPlacedOf(i);
+                  if (placed <= 0) return "not placed yet: goes out on the next trip";
+                  return "ready " + new java.text.SimpleDateFormat("h:mm a MM/dd/yy", java.util.Locale.US).format(new java.util.Date((long) placed + p.planterMinutesOf(i) * 60_000L));
+              }
+
+              void addPlanterCard() {
+                  LinearLayout pl = card("Planters (hotbar)");
+                  pl.addView(tv("Up to 3 planters, each on a short trip from the hive to its own field. A planter is harvested (E, then Yes) when its ready time has passed, then planted again. Every trip starts and ends at the hive. Priority: 1, then 2, then 3.", 12, DIM));
+                  pl.addView(toggle("Use planters", p.planterOn, on -> p.planterOn = on));
+                  for (int i = 0; i < 3; i++) {
+                      final int k = i;
+                      TextView head = tv("Planter " + (i + 1) + ": " + planterReady(i), 13, TXT);
+                      pl.addView(head);
+                      Button fb = button("Field: " + Routes.name(p.planterField(i)), 0, null);
+                      fb.setOnClickListener(v -> {
+                          int j = Routes.index(p.planterField(k));
+                          p.setPlanterField(k, Routes.FIELDS[(j + 1) % Routes.FIELDS.length][0]);
+                          App.save(this); fb.setText("Field: " + Routes.name(p.planterField(k)));
+                      });
+                      pl.addView(fb);
+                      pl.addView(stepper("Hotbar slot (key)", () -> "" + p.planterSlotOf(k), d -> p.setPlanterSlot(k, clamp(p.planterSlotOf(k) + d, 1, 7))));
+                      pl.addView(stepper("Grow time", () -> (p.planterMinutesOf(k) / 60) + "h " + String.format(java.util.Locale.US, "%02d", p.planterMinutesOf(k) % 60) + "m", d -> p.setPlanterMinutes(k, clamp(p.planterMinutesOf(k) + d * 15, 15, 1440))));
+                  }
+                  pl.addView(stepper("Harvest popup, Yes button: across", () -> p.planterYesX + "%", d -> p.planterYesX = clamp(p.planterYesX + d, 20, 90)));
+                  pl.addView(stepper("Harvest popup, Yes button: down", () -> p.planterYesY + "%", d -> p.planterYesY = clamp(p.planterYesY + d, 20, 90)));
+                  pl.addView(button("Forget all placed planters", 0, v -> { p.planter1Placed = 0; p.planter2Placed = 0; p.planter3Placed = 0; App.save(this); toast("Planters forgotten"); recreate(); }));
+              }
+          '''
+
+          def ui(s):
+              a = '        sp.addView(stepper("Sprinkler hotbar slot (key)", () -> "" + p.sprinklerSlot, d -> p.sprinklerSlot = clamp(p.sprinklerSlot + d, 1, 7)));\n        LinearLayout rp = card("Recommended pattern");\n'
+              assert a in s
+              s = s.replace(a, a.replace('        LinearLayout rp', '        addPlanterCard();\n        LinearLayout rp'), 1)
+              m = "    // ------------------------------------------------------------------ Navigation\n    void buildNavigation() {"
+              assert m in s
+              return s.replace(m, UI_HELPER + "\n" + m, 1)
+
+          edit('Profile.java', prof); edit('Engine.java', eng); edit('MainActivity.java', ui)
+          print('planter patch applied')
+          PYEOF
+
       - name: Build
         run: |
           set -e
@@ -55,3 +218,4 @@ jobs:
         with:
           name: BeeMacro-apk
           path: BeeMacro.apk
+          
